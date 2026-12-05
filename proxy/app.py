@@ -40,6 +40,7 @@ try:
     from . import transcode as tc
     from .cache_gc import purge_rolling, sweep_orphan_lyrics
     from .env_merge import parse_env_file
+    from .online_fallback import pick_fallback_candidate
     from .version import get_version
 except ImportError:  # uvicorn --app-dir proxy
     import charts  # type: ignore
@@ -48,6 +49,7 @@ except ImportError:  # uvicorn --app-dir proxy
     import transcode as tc  # type: ignore
     from cache_gc import purge_rolling, sweep_orphan_lyrics  # type: ignore
     from env_merge import parse_env_file  # type: ignore
+    from online_fallback import pick_fallback_candidate  # type: ignore
     from version import get_version  # type: ignore
 
 logger = logging.getLogger("fnmusic_proxy")
@@ -676,6 +678,7 @@ def _reset_search_cache() -> None:
     for task in tasks:
         task.cancel()
     _SEARCH_CACHE.clear()
+    _FALLBACK_CACHE.clear()
 
 
 def _env_watch_stat(path: "str | None" = None):
@@ -813,6 +816,113 @@ def _source_enabled(guid: str) -> bool:
         selected = {name.strip().lower().removesuffix("musicclient") for name in str(CONF["online_sources"]).split(",")}
         return source.lower() in selected
     return True
+
+
+def _active_online_source() -> str:
+    """当前唯一启用的在线音源（与 WebUI 的互斥选择一致）。"""
+    if CONF.get("musicdl_enabled"):
+        return "musicdl"
+    if _netease_enabled():
+        return "netease"
+    if CONF.get("lx_enabled"):
+        return "lx"
+    return ""
+
+
+_FALLBACK_CACHE: "dict[tuple[str, str, str], tuple[float, str | None]]" = {}
+_FALLBACK_HIT_TTL_S = 60.0
+_FALLBACK_MISS_TTL_S = 15.0
+
+
+def _retained_track_any_config(request: Request, guid: str) -> "dict | None":
+    """按当前登录会话查搜索缓存里的旧条目元数据，忽略旧音源配置差异。"""
+    scope = _credential_scope(request)
+    for entry in reversed(list(_SEARCH_CACHE.values())):
+        if entry.get("credentials") != scope:
+            continue
+        for item in entry.get("items", []):
+            if online_guid_from_item(item) == guid:
+                return item
+            for alternative in item.get("_alternatives", []):
+                if online_guid_from_item(alternative) == guid:
+                    return alternative
+    return None
+
+
+async def _search_active_source(request: Request, keyword: str) -> list[dict]:
+    active = _active_online_source()
+    limit = max(10, min(30, int(CONF.get("online_limit") or 30)))
+    if active == "musicdl":
+        data = await fetch_musicdl_search(get_musicdl_client(request.app), keyword, limit)
+        return list((data or {}).get("items") or []) if isinstance(data, dict) else []
+    if active == "netease":
+        return list(await fetch_musicbox_search(get_musicbox_client(request.app), keyword, limit) or [])
+    if active == "lx":
+        return list(await fetch_lx_search(get_lx_client(request.app), keyword, limit) or [])
+    return []
+
+
+async def _fallback_online_guid(request: Request, guid: str) -> "str | None":
+    """旧音源被停用后，用当前音源按同名同歌手曲目续播。
+
+    只对停用音源的 GUID 生效；搜索和匹配都有上限，找不到时保留原有 404 行为。
+    """
+    if _source_enabled(guid):
+        return None
+    active = _active_online_source()
+    if not active or active == source_from_online_guid(guid):
+        logger.info("source fallback skipped guid=%s active=%r (source still enabled or no active source)", guid, active)
+        return None
+
+    snapshot = _lookup_online_snapshot(guid) or _retained_track_any_config(request, guid)
+    info = _snapshot_to_info(snapshot) if isinstance(snapshot, dict) else {}
+    title = title_from_track(info)
+    artist = artist_from_track(info)
+    if not title:
+        logger.info("source fallback skipped guid=%s active=%s (no metadata)", guid, active)
+        return None
+
+    config_key = hashlib.sha256(
+        json.dumps(_source_config(), sort_keys=True).encode()
+    ).hexdigest()[:12]
+    cache_key = (guid, active, config_key)
+    cached = _FALLBACK_CACHE.get(cache_key)
+    if cached:
+        age = time.monotonic() - cached[0]
+        if age < (_FALLBACK_HIT_TTL_S if cached[1] else _FALLBACK_MISS_TTL_S):
+            return cached[1]
+
+    keyword = f"{title} {artist}".strip()
+    # musicdl 的搜索可能触发平台 adaptive timeout，6 秒会误伤仍在返回中的结果。
+    search_budget = max(8.0, min(12.0, float(CONF.get("search_timeout") or 12.0)))
+    token = _FETCH_SCOPE.set(_credential_scope(request) + ":fallback")
+    try:
+        candidates = await asyncio.wait_for(
+            _search_active_source(request, keyword),
+            timeout=search_budget,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.info("fallback search failed for %s: %s", guid, type(exc).__name__)
+        candidates = []
+    finally:
+        _FETCH_SCOPE.reset(token)
+
+    enabled_candidates = [
+        item for item in candidates
+        if isinstance(item, dict)
+        and is_playable_online_track(item, require_id=True)
+        and _source_enabled(online_guid_from_item(item))
+    ]
+    picked = pick_fallback_candidate(
+        title, artist, info.get("duration_s") or 0, enabled_candidates
+    )
+    fallback = online_guid_from_item(picked) if picked else None
+    _FALLBACK_CACHE[cache_key] = (time.monotonic(), fallback)
+    logger.info(
+        "source fallback guid=%s active=%s title=%r artist=%r candidates=%d enabled=%d result=%s",
+        guid, active, title, artist, len(candidates), len(enabled_candidates), fallback or "-",
+    )
+    return fallback
 
 
 ONLINE_TRIAL_MARKERS = (
@@ -5068,9 +5178,14 @@ async def _stream_head_response(request: Request, guid: str, cached: str | None,
         ext = os.path.splitext(cached)[1].lstrip(".") or "mp3"
         full = serve_file_with_range(cached, range_header, media_type_for_ext(ext))
         return Response(status_code=full.status_code, headers=dict(full.headers))
+    resolved_guid = guid
+    if not _source_enabled(guid):
+        resolved_guid = await _fallback_online_guid(request, guid) or guid
     opened = None
     try:
-        opened = await asyncio.wait_for(_open_online_stream(request, guid, range_header), timeout=4.0)
+        opened = await asyncio.wait_for(
+            _open_online_stream(request, resolved_guid, range_header), timeout=10.0
+        )
     except Exception:
         opened = None
     if not opened:
@@ -5141,6 +5256,11 @@ async def stream_track(request: Request, subpath: str = ""):
         return serve_file_with_range(cached, range_header, media_type_for_ext(ext))
     item, entry = _retained_track(request, guid)
     candidates = [guid]
+    # 切源后历史/歌单里仍保留旧音源 GUID：先按歌名/歌手在当前音源找同名曲目。
+    if not _source_enabled(guid):
+        fallback = await _fallback_online_guid(request, guid)
+        if fallback:
+            candidates.append(fallback)
     # Byte offsets are encoding-specific: do not cross sources on seek/probe.
     if should_cache(range_header) and item and request.query_params.get("_ext_rendition") != "1":
         candidates += [online_guid_from_item(x) for x in ordered_stream_alternatives(item)]
@@ -5206,7 +5326,10 @@ async def _transcode_source(request: Request, guid: str) -> "tuple[str | None, d
     if cached:
         return cached, None
     if not _source_enabled(guid):
-        return None, None
+        fallback = await _fallback_online_guid(request, guid)
+        if not fallback:
+            return None, None
+        return await _transcode_source(request, fallback)
     source = source_from_online_guid(guid)
     try:
         if source == "netease":
