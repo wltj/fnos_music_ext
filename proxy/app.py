@@ -40,7 +40,7 @@ try:
     from . import transcode as tc
     from .cache_gc import purge_rolling, sweep_orphan_lyrics
     from .env_merge import parse_env_file
-    from .online_fallback import pick_fallback_candidate
+    from .online_fallback import artist_keys, match_key, pick_fallback_candidate
     from .version import get_version
 except ImportError:  # uvicorn --app-dir proxy
     import charts  # type: ignore
@@ -49,7 +49,7 @@ except ImportError:  # uvicorn --app-dir proxy
     import transcode as tc  # type: ignore
     from cache_gc import purge_rolling, sweep_orphan_lyrics  # type: ignore
     from env_merge import parse_env_file  # type: ignore
-    from online_fallback import pick_fallback_candidate  # type: ignore
+    from online_fallback import artist_keys, match_key, pick_fallback_candidate  # type: ignore
     from version import get_version  # type: ignore
 
 logger = logging.getLogger("fnmusic_proxy")
@@ -5968,9 +5968,63 @@ def _qq_cover_by_albummid(albummid: "str | None") -> str:
     return f"https://y.gtimg.cn/music/photo_new/T002R800x800M000{mid}.jpg?max_age=2592000"
 
 
+async def _enrich_cover_via_itunes(data: dict) -> str:
+    """最后一道公开封面兜底：按歌名/歌手查 Apple iTunes 曲库封面。
+
+    musicdl 的 Kuwo/Migu 结果经常不带 cover_url，酷我 artistpicserver 又会 403；
+    iTunes 的 artwork URL 是公开 CDN，可直接 302 给播放器。
+    """
+    title = str((data or {}).get("title") or "").strip()
+    artist = str((data or {}).get("artist") or "").strip()
+    want_title = match_key(title)
+    if not want_title:
+        return ""
+    key = f"itunes:{title.casefold()}|{artist.casefold()}"
+    cached = _cover_cache_get(key)
+    if cached:
+        return cached
+
+    params = {
+        "term": f"{title} {artist}".strip(),
+        "entity": "song",
+        "media": "music",
+        "limit": 10,
+    }
+    try:
+        async with _cover_cdn_client() as client:
+            r = await client.get("https://itunes.apple.com/search", params=params, timeout=6.0)
+        if r.status_code != 200:
+            return ""
+        results = (r.json() or {}).get("results") or []
+    except Exception as e:
+        logger.debug("itunes cover search failed for %s: %s", title, e)
+        return ""
+
+    want_artists = artist_keys(artist)
+    exact = []
+    for index, item in enumerate(results):
+        if not isinstance(item, dict):
+            continue
+        if match_key(item.get("trackName")) != want_title:
+            continue
+        have_artists = artist_keys(item.get("artistName"))
+        artist_match = bool(want_artists and have_artists and (want_artists & have_artists))
+        exact.append((0 if artist_match else 1, index, item))
+    if not exact:
+        return ""
+    exact.sort(key=lambda row: (row[0], row[1]))
+    item = exact[0][2]
+    art = str(item.get("artworkUrl100") or item.get("artworkUrl60") or "")
+    if not art:
+        return ""
+    art = re.sub(r"/\d+x\d+bb\.", "/600x600bb.", art)
+    _cover_cache_put(key, art)
+    return art
+
+
 async def _enrich_cover_via_netease(request: Request, guid: str, data: dict) -> str:
     """musicdl/lx 空封面 → 网易 cloudsearch 同名曲补全（FNMUSIC_COVER_ENRICH=1）。"""
-    if not CONF.get("cover_enrich", True):
+    if not CONF.get("cover_enrich", True) or not _netease_enabled():
         return ""
     title = str((data or {}).get("title") or "").strip()
     if not title:
@@ -6058,7 +6112,7 @@ def _embedded_cover_bytes(guid: str) -> "tuple[bytes, str] | None":
 
 
 def _placeholder_cover_response(guid: str) -> Response:
-    """占位图池确定性选取（guid 哈希），客户端缓存 1 天。"""
+    """占位图池确定性选取（guid 哈希）；短缓存，便于新封面兜底尽快生效。"""
     digest = hashlib.sha256(str(guid or "").encode()).hexdigest()
     name = f"placeholder-{int(digest[:8], 16) % _PLACEHOLDER_COUNT}.png"
     content = _PLACEHOLDER_CACHE.get(name)
@@ -6073,7 +6127,7 @@ def _placeholder_cover_response(guid: str) -> Response:
     return Response(
         content=content,
         media_type="image/png",
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": "public, max-age=300"},
     )
 
 
@@ -6156,6 +6210,10 @@ async def static_cover(request: Request, subpath: str = ""):
         return _placeholder_cover_response(guid)
 
     data = await _online_info(request, guid)
+    if not isinstance(data, dict) or not data.get("title"):
+        snap = _lookup_online_snapshot(guid) or _retained_track_any_config(request, guid)
+        if isinstance(snap, dict):
+            data = _snapshot_to_info(snap)
     cover = str((data or {}).get("cover_url") or "")
     # ① 已知直链封面直接 302；酷我文本封面（artistpicserver 返回的是文本页）除外
     if cover and _KW_TEXT_COVER_HOST not in cover:
@@ -6171,7 +6229,10 @@ async def static_cover(request: Request, subpath: str = ""):
     if direct:
         return RedirectResponse(direct, status_code=302)
 
-    # ③ 网易 cloudsearch 同名曲补全
+    # ③ 公开封面兜底：iTunes 同名曲 → 网易 cloudsearch 同名曲
+    enriched = await _enrich_cover_via_itunes(data or {})
+    if enriched:
+        return RedirectResponse(enriched, status_code=302)
     enriched = await _enrich_cover_via_netease(request, guid, data or {})
     if enriched:
         return RedirectResponse(enriched, status_code=302)
